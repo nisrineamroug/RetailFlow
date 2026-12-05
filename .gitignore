@@ -1,0 +1,15 @@
+.env
+__pycache__/
+.pytest_cache/
+*.py[cod]
+
+# Local Spark/Delta output and streaming state
+data/
+checkpoints/
+spark-warehouse/
+/lakehouse/
+/lakehouse-export/
+
+# Downloaded source workbook
+/online+retail+ii/*.xlsx
+/online_retail_II.xlsx
