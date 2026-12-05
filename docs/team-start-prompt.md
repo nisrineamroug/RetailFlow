@@ -17,18 +17,16 @@ or use the copy from our agreed shared location. This is the Excel dataset, not
 the project PDF or the similarly named "Online Retail" dataset.
 
 The downloaded file is excluded from Git, so it will not arrive automatically
-when you clone the repository. Place it at:
+when you clone the repository. Place it at the repository root:
 
 ```text
-online+retail+ii\online_retail_II.xlsx
+online_retail_II.xlsx
 ```
 
-In Nisrine's workspace, it is currently at
-`E:\-RetailFlow\online+retail+ii\online_retail_II.xlsx`.
 Confirm that the file is in the expected location:
 
 ```powershell
-Test-Path .\online+retail+ii\online_retail_II.xlsx
+Test-Path .\online_retail_II.xlsx
 ```
 
 It should return `True`.
@@ -45,8 +43,8 @@ docker compose up -d --build
 docker compose ps
 ```
 
-Wait for PostgreSQL and Kafka to show as healthy before continuing. `.env.example`
-contains local development values only; do not commit `.env`.
+Wait for PostgreSQL, Kafka, and MLflow to show as healthy before continuing.
+`.env.example` contains local development values only; do not commit `.env`.
 
 ### 3. Set up the Spark job helper
 
@@ -119,7 +117,26 @@ Submit-RetailFlowJob -ScriptName 'validate_silver_quality.py' -Packages $deltaPa
 .\scripts\export-lakehouse.ps1
 ```
 
-### 5. Find the results and continue the project
+### 5. Build Gold analytics and train the demand model
+
+Run the Gold job after Silver validation:
+
+```powershell
+Submit-RetailFlowJob -ScriptName 'build_gold_ml.py' -Packages $deltaPackages
+```
+
+The job compares Linear Regression and Random Forest using a chronological
+holdout, records RMSE/MAE and the selected Spark MLlib model in MLflow, and
+writes the next seven days of product forecasts to Gold Delta.
+Open [http://localhost:5000](http://localhost:5000) to inspect the
+`RetailFlow-Demand-Forecast` experiment.
+
+Online Retail II has no physical store identifier, so its forecast is at the
+product level. When CDC inventory is present, the job joins that product
+forecast to the latest product/store stock to produce replenishment risks.
+See `docs\analytics-ml.md` for table definitions and limitations.
+
+### 6. Find the results and continue the project
 
 The active Lakehouse is in Docker's persistent `spark_lakehouse` volume at
 `/opt/spark/work/lakehouse`. The export is placed in the ignored
@@ -133,10 +150,10 @@ obtain the workbook through the agreed project source and run the pipeline
 locally, or receive generated outputs through the team's approved file-sharing
 method.
 
-The ingestion, Bronze/Silver, and data-quality work is ready. Continue with
-Gold/ML using the Silver sales tables, and orchestration/dashboard using the
-pipeline outputs and quality reports. See `README.md` and the component guides
-in `docs\` for more detail.
+The ingestion, Bronze/Silver, quality, and Gold/ML jobs are implemented. The
+remaining team work is orchestration/dashboard, metadata catalog, monitoring,
+and security/RGPD governance. See `README.md` and the component guides in
+`docs\` for more detail.
 
 `docker compose down` stops the services but preserves their data. **Do not run
 `docker compose down -v` unless you intend to erase the local database, Kafka,

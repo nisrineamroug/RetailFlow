@@ -4,17 +4,17 @@ This repository implements the ingestion, Bronze/Silver Lakehouse, and data-qual
 part of the project. Docker Compose runs PostgreSQL, Kafka, Debezium, and Spark.
 
 ```text
-Online Retail II workbook ──> Bronze ──> Silver ──> Gold/ML (next work)
+Online Retail II workbook ──> Bronze ──> Silver ──> Gold/MLflow
 Simulated sales ────────────> Bronze ──> Silver
-PostgreSQL CDC ─────────────> Bronze ──> Silver ──> Orchestration/dashboard (next work)
+PostgreSQL CDC ─────────────> Bronze ──> Silver ──> replenishment risk / dashboards
 ```
 
 ## Before the first run
 
 You need Docker Desktop, Windows PowerShell, and Python on the host (for the
-simulated-sales producer). Download the Online Retail II workbook and put it at
-`online+retail+ii/online_retail_II.xlsx` in this repository. The workbook is
-intentionally excluded from Git, and the Spark image build expects it there.
+simulated-sales producer). Place the Online Retail II workbook at
+`online_retail_II.xlsx` in the repository root. The workbook is intentionally
+excluded from Git and copied into the Spark image at build time.
 
 From the repository root, create your local environment file and start the
 services:
@@ -27,7 +27,7 @@ docker compose ps
 ```
 
 The example `.env` values are for local development only. Do not commit `.env`.
-Wait for PostgreSQL and Kafka to show as healthy before continuing.
+Wait for PostgreSQL, Kafka, and MLflow to show as healthy before continuing.
 
 ## Run the first end-to-end pipeline
 
@@ -98,6 +98,17 @@ $kafkaPackages = "$deltaPackages,org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.
    .\scripts\export-lakehouse.ps1
    ```
 
+6. Build the Gold analytics cube, train and evaluate both demand models, and
+   publish the selected 7-day forecasts:
+
+   ```powershell
+   Submit-RetailFlowJob -ScriptName 'build_gold_ml.py' -Packages $deltaPackages
+   ```
+
+   MLflow is available at `http://localhost:5000`. The job writes Gold Delta
+   tables into the shared Lakehouse volume and logs the evaluation runs and
+   final model to the `RetailFlow-Demand-Forecast` experiment.
+
 The checks report their pass/fail status and write reports under
 `lakehouse-export/reports/great_expectations/`. The retention script is
 optional and preview-only by default; see
@@ -123,7 +134,8 @@ ones.
 ## Team handoff
 
 - **Ingestion/Bronze/Silver/data quality:** implemented in this repository.
-- **Gold/ML:** build on the Silver tables, especially `historical_sales`.
+- **Gold/ML:** implemented in `scripts/build_gold_ml.py`; details and outputs are
+  documented in [`docs/analytics-ml.md`](docs/analytics-ml.md).
 - **Orchestration/dashboard:** use the pipeline, Silver outputs, and quality
   reports.
 
