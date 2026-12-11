@@ -5,6 +5,8 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-retailflow}
       POSTGRES_USER: ${POSTGRES_USER:-retailflow}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      ANALYTICS_READONLY_USER: ${ANALYTICS_READONLY_USER:-retailflow_readonly}
+      ANALYTICS_READONLY_PASSWORD: ${ANALYTICS_READONLY_PASSWORD:-analytics_local_only_change_me}
     command:
       - postgres
       - -c
@@ -42,6 +44,7 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
       KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: ${KAFKA_HEAP_OPTS:--Xms256m -Xmx512m}
     ports:
       - "${KAFKA_HOST_PORT:-9094}:9094"
     volumes:
@@ -74,6 +77,7 @@ services:
       VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
       KEY_CONVERTER_SCHEMAS_ENABLE: "false"
       VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+      HEAP_OPTS: ${CONNECT_HEAP_OPTS:--Xms128m -Xmx512m}
     ports:
       - "${CONNECT_HOST_PORT:-8083}:8083"
     restart: unless-stopped
@@ -84,11 +88,52 @@ services:
       context: .
       dockerfile: docker/spark/Dockerfile
     command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master", "--host", "spark-master"]
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
     ports:
       - "${SPARK_MASTER_HOST_PORT:-7077}:7077"
       - "${SPARK_UI_HOST_PORT:-8080}:8080"
     volumes:
       - spark_lakehouse:/opt/spark/work/lakehouse
+    restart: unless-stopped
+
+  mlflow:
+    image: retailflow-spark:3.5.3
+    build:
+      context: .
+      dockerfile: docker/spark/Dockerfile
+    command:
+      - mlflow
+      - server
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5000"
+      - --backend-store-uri
+      - sqlite:////opt/spark/work/lakehouse/mlflow.db
+      - --default-artifact-root
+      - file:///opt/spark/work/lakehouse/mlartifacts
+      - --workers
+      - "1"
+      - --gunicorn-opts
+      - "--timeout 300"
+    ports:
+      - "${MLFLOW_HOST_PORT:-5000}:5000"
+    volumes:
+      - spark_lakehouse:/opt/spark/work/lakehouse
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:5000/health', timeout=3).read()"
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 180s
     restart: unless-stopped
 
   spark-worker:
@@ -105,7 +150,339 @@ services:
       - spark_lakehouse:/opt/spark/work/lakehouse
     restart: unless-stopped
 
+  airflow-db:
+    profiles: ["khadija"]
+    image: postgres:16.4
+    environment:
+      POSTGRES_DB: airflow
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD:?Set AIRFLOW_DB_PASSWORD in .env}
+    volumes:
+      - airflow_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  airflow-init:
+    profiles: ["khadija"]
+    image: retailflow-airflow:2.10.5
+    build:
+      context: .
+      dockerfile: docker/airflow/Dockerfile
+    depends_on:
+      airflow-db:
+        condition: service_healthy
+    environment: &airflow-environment
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD:?Set AIRFLOW_DB_PASSWORD in .env}@airflow-db:5432/airflow
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:?Set AIRFLOW_SECRET_KEY in .env}
+      AIRFLOW_ADMIN_USERNAME: ${AIRFLOW_ADMIN_USERNAME:-khadija}
+      AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?Set AIRFLOW_ADMIN_PASSWORD in .env}
+      AIRFLOW_ADMIN_EMAIL: ${AIRFLOW_ADMIN_EMAIL:-khadija@example.invalid}
+      RETAILFLOW_DOCKER_NETWORK: ${RETAILFLOW_NETWORK_NAME:-retailflow}
+      RETAILFLOW_SPARK_VOLUME: ${RETAILFLOW_SPARK_VOLUME:-retailflow-main_spark_lakehouse}
+      POSTGRES_DB: ${POSTGRES_DB:-retailflow}
+      POSTGRES_USER: ${POSTGRES_USER:-retailflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      AIRFLOW__WEBSERVER__WORKERS: "2"
+      # Passed by the DAG to the Superset dashboard bootstrap task.
+      ANALYTICS_READONLY_USER: ${ANALYTICS_READONLY_USER:-retailflow_readonly}
+      ANALYTICS_READONLY_PASSWORD: ${ANALYTICS_READONLY_PASSWORD:-analytics_local_only_change_me}
+      SUPERSET_ADMIN_USERNAME: ${SUPERSET_ADMIN_USERNAME:-khadija}
+      SUPERSET_ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD:?Set SUPERSET_ADMIN_PASSWORD in .env}
+      SUPERSET_ANALYST_USERNAME: ${SUPERSET_ANALYST_USERNAME:-analyste}
+      SUPERSET_ANALYST_PASSWORD: ${SUPERSET_ANALYST_PASSWORD:-}
+    volumes:
+      - ./dags:/opt/airflow/dags:ro
+      - ./scripts/airflow:/opt/retailflow/scripts/airflow:ro
+      - airflow_logs:/opt/airflow/logs
+    command: ["bash", "/opt/retailflow/scripts/airflow/init.sh"]
+    restart: "no"
+
+  airflow-webserver:
+    profiles: ["khadija"]
+    image: retailflow-airflow:2.10.5
+    build:
+      context: .
+      dockerfile: docker/airflow/Dockerfile
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    environment: *airflow-environment
+    ports:
+      - "${AIRFLOW_HOST_PORT:-8082}:8080"
+    volumes:
+      - ./dags:/opt/airflow/dags:ro
+      - airflow_logs:/opt/airflow/logs
+    command: ["airflow", "webserver"]
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  airflow-scheduler:
+    profiles: ["khadija"]
+    image: retailflow-airflow:2.10.5
+    build:
+      context: .
+      dockerfile: docker/airflow/Dockerfile
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      analytics-access-init:
+        condition: service_completed_successfully
+      spark-master:
+        condition: service_started
+      kafka:
+        condition: service_healthy
+      debezium-init:
+        condition: service_completed_successfully
+    environment: *airflow-environment
+    volumes:
+      - ./dags:/opt/airflow/dags:ro
+      - airflow_logs:/opt/airflow/logs
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: ["airflow", "scheduler"]
+    restart: unless-stopped
+
+  stream-processors:
+    profiles: ["khadija"]
+    image: retailflow-spark:3.5.3
+    build:
+      context: .
+      dockerfile: docker/spark/Dockerfile
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      analytics-access-init:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-retailflow}
+      POSTGRES_USER: ${POSTGRES_USER:-retailflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    # One Spark application runs the sales and CDC Bronze consumers and the
+    # speed-layer stock alerts (three queries, separate checkpoints).
+    command:
+      - /opt/spark/bin/spark-submit
+      - --master
+      - local[2]
+      - --driver-memory
+      - 1g
+      - --conf
+      - spark.jars.ivy=/tmp/spark-ivy
+      - --packages
+      - io.delta:delta-spark_2.12:3.2.0,org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3
+      - /opt/spark/work/scripts/run_stream_processors.py
+    volumes:
+      - spark_lakehouse:/opt/spark/work/lakehouse
+    # 1 GB driver heap + JVM/Python overhead; OOM-kill and restart rather
+    # than starve the Docker VM. Checkpoints make restarts safe.
+    mem_limit: 1900m
+    restart: unless-stopped
+
+  debezium-init:
+    profiles: ["khadija"]
+    image: retailflow-spark:3.5.3
+    build:
+      context: .
+      dockerfile: docker/spark/Dockerfile
+    depends_on:
+      connect:
+        condition: service_started
+    environment:
+      CONNECT_URL: http://connect:8083
+      POSTGRES_DB: ${POSTGRES_DB:-retailflow}
+      POSTGRES_USER: ${POSTGRES_USER:-retailflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    command:
+      - python3
+      - /opt/spark/work/scripts/register_debezium_connector.py
+    restart: on-failure
+
+  analytics-access-init:
+    profiles: ["khadija"]
+    image: postgres:16.4
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-retailflow}
+      POSTGRES_USER: ${POSTGRES_USER:-retailflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      ANALYTICS_READONLY_USER: ${ANALYTICS_READONLY_USER:-retailflow_readonly}
+      ANALYTICS_READONLY_PASSWORD: ${ANALYTICS_READONLY_PASSWORD:-analytics_local_only_change_me}
+      # libpq settings: connect to the postgres service, not a local socket.
+      PGHOST: postgres
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    command: ["bash", "/docker-entrypoint-initdb.d/02-analytics-readonly.sh"]
+    restart: "no"
+
+  inventory-change-simulator:
+    profiles: ["khadija"]
+    image: retailflow-spark:3.5.3
+    depends_on:
+      postgres:
+        condition: service_healthy
+      debezium-init:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-retailflow}
+      POSTGRES_USER: ${POSTGRES_USER:-retailflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      CDC_EVENTS_PER_HOUR: ${CDC_EVENTS_PER_HOUR:-500}
+    command:
+      - python3
+      - /opt/spark/work/scripts/simulate_inventory_updates.py
+    restart: unless-stopped
+
+  sales-event-producer:
+    profiles: ["khadija"]
+    image: retailflow-spark:3.5.3
+    depends_on:
+      kafka:
+        condition: service_healthy
+    command:
+      - python3
+      - /opt/spark/work/scripts/produce_sales_events.py
+      - --reference
+      - /opt/spark/work/lakehouse/reference/historical_sales_events.json
+      - --bootstrap-servers
+      - kafka:9092
+      - --wait-for-reference
+    volumes:
+      - spark_lakehouse:/opt/spark/work/lakehouse
+    restart: unless-stopped
+
+  superset:
+    profiles: ["khadija"]
+    image: retailflow-superset:4.1.1
+    build:
+      context: .
+      dockerfile: docker/superset/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SUPERSET_CONFIG_PATH: /app/pythonpath/superset_config.py
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:?Set SUPERSET_SECRET_KEY in .env}
+      SUPERSET_ADMIN_USERNAME: ${SUPERSET_ADMIN_USERNAME:-khadija}
+      SUPERSET_ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD:?Set SUPERSET_ADMIN_PASSWORD in .env}
+      SUPERSET_ADMIN_EMAIL: ${SUPERSET_ADMIN_EMAIL:-khadija@example.invalid}
+      # Used by bootstrap_dashboard.py when it is run manually in this container.
+      SUPERSET_URL: http://localhost:8088
+      POSTGRES_DB: ${POSTGRES_DB:-retailflow}
+      ANALYTICS_READONLY_USER: ${ANALYTICS_READONLY_USER:-retailflow_readonly}
+      ANALYTICS_READONLY_PASSWORD: ${ANALYTICS_READONLY_PASSWORD:-analytics_local_only_change_me}
+      SUPERSET_ANALYST_USERNAME: ${SUPERSET_ANALYST_USERNAME:-analyste}
+      SUPERSET_ANALYST_PASSWORD: ${SUPERSET_ANALYST_PASSWORD:-}
+    ports:
+      - "${SUPERSET_HOST_PORT:-8088}:8088"
+    volumes:
+      - ./superset/superset_config.py:/app/pythonpath/superset_config.py:ro
+      - superset_home:/app/superset_home
+    command:
+      - /bin/sh
+      - -c
+      - >-
+        superset db upgrade &&
+        superset fab create-admin
+        --username "$$SUPERSET_ADMIN_USERNAME"
+        --firstname RetailFlow --lastname Admin
+        --email "$$SUPERSET_ADMIN_EMAIL"
+        --password "$$SUPERSET_ADMIN_PASSWORD" &&
+        superset init &&
+        /usr/bin/run-server.sh
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8088/health', timeout=3).read()"
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    restart: unless-stopped
+
+  kafka-exporter:
+    profiles: ["khadija"]
+    image: danielqsj/kafka-exporter:v1.8.0
+    command: ["--kafka.server=kafka:9092"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    expose:
+      - "9308"
+    restart: unless-stopped
+
+  prometheus:
+    profiles: ["khadija"]
+    image: prom/prometheus:v2.55.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "${PROMETHEUS_HOST_PORT:-9090}:9090"
+    restart: unless-stopped
+
+  grafana:
+    profiles: ["khadija"]
+    image: grafana/grafana:11.4.0
+    depends_on:
+      prometheus:
+        condition: service_started
+      analytics-access-init:
+        condition: service_completed_successfully
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USERNAME:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
+      POSTGRES_READONLY_USER: ${ANALYTICS_READONLY_USER:-retailflow_readonly}
+      POSTGRES_READONLY_PASSWORD: ${ANALYTICS_READONLY_PASSWORD:-analytics_local_only_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-retailflow}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    ports:
+      - "${GRAFANA_HOST_PORT:-3000}:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
 volumes:
   postgres_data:
   kafka_data:
   spark_lakehouse:
+    name: ${RETAILFLOW_SPARK_VOLUME:-retailflow-main_spark_lakehouse}
+  airflow_postgres_data:
+  airflow_logs:
+  superset_home:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  default:
+    name: ${RETAILFLOW_NETWORK_NAME:-retailflow}

@@ -1,0 +1,7 @@
+# Files executed inside Linux containers must keep LF line endings even on a
+# Windows checkout (CRLF breaks bash: "set: pipefail: invalid option name").
+*.sh text eol=lf
+*.sql text eol=lf
+Dockerfile text eol=lf
+*.py text eol=lf
+*.yml text eol=lf

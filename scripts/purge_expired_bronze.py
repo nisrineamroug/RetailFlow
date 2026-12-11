@@ -64,7 +64,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for table_name in BRONZE_TABLES:
             table_path = args.lakehouse_root / "bronze" / table_name
             if not table_path.is_dir():
-                raise FileNotFoundError(f"Bronze Delta table not found: {table_path}")
+                logging.info(
+                    "Skipping uninitialized Bronze table %s at %s",
+                    table_name,
+                    table_path,
+                )
+                continue
 
             table = DeltaTable.forPath(spark, str(table_path))
             expired_condition = col("ingested_at") < cutoff_literal

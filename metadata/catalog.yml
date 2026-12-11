@@ -1,0 +1,230 @@
+catalog_version: 1
+project: RetailFlow
+owner: Khadija
+last_reviewed: 2026-12-08
+data_products:
+  - name: bronze.historical_sales
+    path: /opt/spark/work/lakehouse/bronze/historical_sales
+    source: Online Retail II workbook, both yearly sheets
+    grain: one source invoice line
+    classification: confidential_pseudonymized
+    personal_data: customer_id_sha256
+    retention: 90 days from ingested_at
+    owner: Nisrine
+    downstream:
+      - silver.historical_sales
+  - name: bronze.realtime_sales
+    path: /opt/spark/work/lakehouse/bronze/realtime_sales
+    source: Kafka topic retailflow.sales.events
+    grain: one sales event
+    classification: internal
+    personal_data: none in the current event schema
+    retention: 90 days from ingested_at
+    owner: Nisrine
+    downstream:
+      - silver.realtime_sales
+  - name: bronze.postgres_cdc
+    path: /opt/spark/work/lakehouse/bronze/postgres_cdc
+    source: Debezium topics retailflow.public.products and retailflow.public.inventory
+    grain: one PostgreSQL change event
+    classification: internal
+    personal_data: none in the current source tables
+    retention: 90 days from ingested_at
+    owner: Nisrine
+    downstream:
+      - silver.inventory_changes
+      - silver.product_changes
+  - name: silver.historical_sales
+    path: /opt/spark/work/lakehouse/silver/historical_sales
+    source: bronze.historical_sales
+    grain: one validated, deduplicated invoice line
+    classification: internal
+    personal_data: none
+    retention: project lifetime; access controlled
+    owner: Nisrine
+    downstream:
+      - gold.sales_daily
+      - gold.demand_forecasts
+  - name: silver.realtime_sales
+    path: /opt/spark/work/lakehouse/silver/realtime_sales
+    source: bronze.realtime_sales
+    grain: one validated sales event
+    classification: internal
+    personal_data: none
+    retention: project lifetime; access controlled
+    owner: Nisrine
+    downstream:
+      - business monitoring
+  - name: silver.inventory_changes
+    path: /opt/spark/work/lakehouse/silver/inventory_changes
+    source: bronze.postgres_cdc
+    grain: one validated inventory change
+    classification: internal
+    personal_data: none
+    retention: project lifetime; access controlled
+    owner: Nisrine
+    downstream:
+      - gold.replenishment_risk
+  - name: gold.sales_daily
+    path: /opt/spark/work/lakehouse/gold/sales_daily
+    source: silver.historical_sales
+    grain: sale date x product x country
+    classification: internal_aggregated
+    personal_data: none
+    retention: project lifetime
+    owner: Lina
+    downstream:
+      - analytics.sales_daily
+      - analytics.v_sales_trend
+  - name: gold.demand_forecasts
+    path: /opt/spark/work/lakehouse/gold/demand_forecasts
+    source: gold.sales_daily and Spark MLlib
+    grain: one product forecast for a seven-day horizon
+    classification: internal_aggregated
+    personal_data: none
+    retention: project lifetime; replace on each successful model run
+    owner: Lina
+    downstream:
+      - analytics.demand_forecasts
+      - analytics.v_top_forecasts
+      - analytics.v_forecast_kpis
+      - analytics.v_model_quality
+  - name: gold.demand_forecasts_by_store
+    path: /opt/spark/work/lakehouse/gold/demand_forecasts_by_store
+    source: gold.demand_forecasts, synthetic store sales shares, and PostgreSQL CDC inventory
+    grain: one product/store allocation of a product-level seven-day forecast
+    classification: internal_synthetic_demo
+    personal_data: none
+    retention: project lifetime; replace on each successful model run
+    owner: Lina
+    limitations:
+      - Online Retail II has no store identifier
+      - Store allocations are synthetic and are not independently validated
+    downstream:
+      - analytics.demand_forecasts_by_store
+      - analytics.v_store_stockout_rate
+  - name: gold.replenishment_risk
+    path: /opt/spark/work/lakehouse/gold/replenishment_risk
+    source: gold.demand_forecasts_by_store and silver.inventory_changes
+    grain: product x store
+    classification: internal_synthetic_demo
+    personal_data: none
+    retention: project lifetime; replace on each successful model run
+    owner: Lina
+    availability: matching product identifiers are seeded from historical StockCode values
+    business_rules: scripts/retailflow_rules.py (shared with the speed layer)
+    downstream:
+      - analytics.v_replenishment_risk
+  - name: gold.dim_product
+    path: /opt/spark/work/lakehouse/gold/dim_product
+    source: gold.sales_daily
+    grain: one product (StockCode) with its observed description
+    classification: internal
+    personal_data: none
+    retention: project lifetime; replace on each successful model run
+    owner: Lina
+    downstream:
+      - analytics.dim_product
+  - name: analytics.realtime_stock_status
+    path: PostgreSQL schema analytics
+    source: Kafka topic retailflow.public.inventory (Debezium CDC) merged with gold.demand_forecasts_by_store
+    produced_by: scripts/stream_stock_alerts.py (speed layer; runs continuously in the stream-processors service)
+    grain: product x store, latest state
+    classification: internal_synthetic_demo
+    personal_data: none
+    retention: current state only; rows removed when the source inventory row is deleted
+    owner: Khadija
+    business_rules: scripts/retailflow_rules.py (shared with the batch layer)
+    downstream:
+      - analytics.v_realtime_stock_alerts
+      - Grafana RetailFlow - Real-time stock alerts
+  - name: analytics.realtime_stock_alerts
+    path: PostgreSQL schema analytics
+    source: analytics.realtime_stock_status transitions
+    produced_by: scripts/stream_stock_alerts.py (speed layer; runs continuously in the stream-processors service)
+    grain: one alert transition into OUT_OF_STOCK, CRITICAL or WARNING
+    classification: internal_synthetic_demo
+    personal_data: none
+    retention: 90 days from detected_at (purged by the speed-layer job)
+    owner: Khadija
+    downstream:
+      - Grafana RetailFlow - Real-time stock alerts
+  - name: analytics.v_sales_trend
+    path: PostgreSQL schema analytics
+    source: analytics.sales_daily
+    grain: sale date
+    classification: internal_aggregated
+    personal_data: none
+    retention: refreshed by the Airflow pipeline
+    owner: Khadija
+  - name: analytics.v_top_forecasts
+    path: PostgreSQL schema analytics
+    source: analytics.demand_forecasts
+    grain: product
+    classification: internal_aggregated
+    personal_data: none
+    retention: refreshed by the Airflow pipeline
+    owner: Khadija
+  - name: analytics.v_top_selling_products
+    path: PostgreSQL schema analytics
+    source: analytics.sales_daily
+    grain: one row per top-10 historical product
+    classification: internal_aggregated
+    personal_data: none
+    retention: refreshed by the Airflow pipeline
+    owner: Khadija
+  - name: analytics.v_forecast_kpis
+    path: PostgreSQL schema analytics
+    source: analytics.demand_forecasts
+    grain: one row per successful forecast publication
+    classification: internal_aggregated
+    personal_data: none
+    retention: refreshed by the Airflow pipeline
+    owner: Khadija
+  - name: analytics.v_store_stockout_rate
+    path: PostgreSQL schema analytics
+    source: analytics.demand_forecasts_by_store
+    grain: one row per store
+    classification: internal_synthetic_demo
+    personal_data: none
+    retention: refreshed by the Airflow pipeline
+    owner: Khadija
+  - name: analytics.v_model_quality
+    path: PostgreSQL schema analytics
+    source: analytics.demand_forecasts
+    grain: one row per selected model
+    classification: internal_aggregated
+    personal_data: none
+    retention: refreshed by the Airflow pipeline
+    owner: Khadija
+  - name: analytics.v_replenishment_risk
+    path: PostgreSQL schema analytics
+    source: analytics.replenishment_risk and analytics.dim_product
+    grain: product x store
+    classification: internal_synthetic_demo
+    personal_data: none
+    retention: refreshed by the Airflow pipeline
+    owner: Khadija
+  - name: analytics.v_realtime_stock_alerts
+    path: PostgreSQL schema analytics
+    source: analytics.realtime_stock_status and analytics.dim_product
+    grain: product x store, latest state
+    classification: internal_synthetic_demo
+    personal_data: none
+    retention: live view over the speed-layer table
+    owner: Khadija
+dashboards:
+  - name: Superset - RetailFlow - Pilotage des ventes & stocks
+    url: http://localhost:8088/superset/dashboard/retailflow/
+    built_by: superset/bootstrap_dashboard.py (Airflow task refresh_superset_dashboard)
+    datasets: [v_forecast_kpis, v_top_forecasts, v_top_selling_products, v_store_stockout_rate, v_sales_trend, v_model_quality, v_replenishment_risk, v_realtime_stock_alerts]
+    access: Admin (khadija); Gamma + RetailFlow_Data_Reader (analyste)
+  - name: Grafana - RetailFlow - Business KPIs
+    url: http://localhost:3000/d/retailflow-business
+    access: Grafana administrator; PostgreSQL read-only datasource
+  - name: Grafana - RetailFlow - Real-time stock alerts
+    url: http://localhost:3000/d/retailflow-realtime
+    access: Grafana administrator; PostgreSQL read-only datasource
+  - name: Grafana - RetailFlow - Kafka monitoring
+    url: http://localhost:3000/d/retailflow-kafka
+    access: Grafana administrator; Prometheus datasource
