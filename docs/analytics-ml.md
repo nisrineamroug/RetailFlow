@@ -12,11 +12,19 @@ Online Retail II contains invoice date, product, quantity, price, customer ID,
 and country. It does **not** contain a physical `store_id`. The historical model
 therefore forecasts product-level demand; it does not claim store-specific
 accuracy. Country is retained as a geography dimension in the Gold cube.
-When Silver CDC inventory is available, the product forecast is joined to each
-current product/store stock level to produce a replenishment-risk table. This
-join requires matching product identifiers; the sample PostgreSQL seed uses
-`P001`-style IDs, while the workbook uses its own `StockCode` values. Without a
-shared product key or an explicit mapping, the risk table can be empty.
+The Airflow pipeline creates matching synthetic product rows from historical
+`StockCode` values in PostgreSQL and seeds deterministic stock quantities for
+three demo stores. These quantities are not observed inventory. The optional
+Compose profile continuously generates CDC updates from this synthetic stock.
+
+The store-level forecast table distributes each product forecast across
+matching inventory rows using the most recent 28 days of simulated store sales
+shares. If a product has no store sales, its forecast is split equally across
+its seeded stores. These allocations are clearly tagged and are not
+store-specific model predictions: model holdout RMSE/MAE applies only to the
+product-level historical forecast. Real store-level accuracy requires a
+historical source with a true store identifier and should not be inferred from
+this workbook.
 
 ## Gold tables
 
@@ -30,7 +38,30 @@ All tables are written below `/opt/spark/work/lakehouse/gold`:
 | `dim_country` | Country values from the source |
 | `demand_training_features` | Product/day lags, rolling statistics, calendar features and next-7-day target |
 | `demand_forecasts` | Product-level demand and revenue forecast for the next 7 days |
+| `demand_forecasts_by_store` | Product/store allocation of the product forecast with synthetic method and stockout metrics |
 | `replenishment_risk` | Forecast joined to latest CDC stock by product/store, when that table exists |
+
+### Shared stock-risk rules (batch and speed layers)
+
+The stock columns of `demand_forecasts_by_store` and `replenishment_risk`
+(`predicted_shortage_units`, `stockout_risk`, `days_of_cover`, and
+`alert_level`) come from [`scripts/retailflow_rules.py`](../scripts/retailflow_rules.py).
+The real-time speed layer ([`scripts/stream_stock_alerts.py`](../scripts/stream_stock_alerts.py))
+imports the same module to score live CDC stock against these forecasts, so a
+product/store gets the same classification in both paths:
+
+| `alert_level` | Condition |
+| --- | --- |
+| `OUT_OF_STOCK` | `stock_quantity <= 0` |
+| `NO_FORECAST` | no forecast for the product/store |
+| `CRITICAL` | stock covers fewer than 2 days of forecast demand |
+| `WARNING` | `stock_quantity < forecast_units_7d` (the `stockout_risk` flag) |
+| `OK` | stock covers the whole forecast horizon |
+
+`days_of_cover = stock_quantity × horizon_days / forecast_units_7d` (null when
+the forecast is zero). The rules are plain Spark Column expressions with no
+Python UDFs, so they also run on a cluster without shipping the module to
+executors. `tests/test_retailflow_rules.py` covers each level.
 
 Returns remain visible in the cube but are excluded from the positive-demand
 target. Features include product identity, lagged demand (1/7/14/28 days),
@@ -77,6 +108,7 @@ horizon, pass for example:
 Submit-RetailFlowJob -ScriptName 'build_gold_ml.py' -Packages $deltaPackages -ScriptArgs @('--test-days', '84', '--horizon-days', '7')
 ```
 
-The trained holdout metrics and selected model are printed at completion. The
-forecast table is designed for downstream dashboards and the inventory join;
-the model is logged in MLflow but is not registered or automatically deployed.
+The trained holdout metrics and selected model are printed at completion.
+Projected stockout pairs and shortage units are written to the Airflow task log
+as a warning whenever risk is nonzero. The model is logged in MLflow but is not
+registered or automatically deployed.
