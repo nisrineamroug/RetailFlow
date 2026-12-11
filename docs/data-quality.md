@@ -65,6 +65,10 @@ Bronze tables. Delta's default 7-day safety window is retained before unreferenc
 files are physically vacuumed; do not lower or bypass that safeguard while
 streams or readers may be active.
 
+When the optional `khadija` profile is enabled, Airflow runs the purge with
+`--apply` after each successful daily publication. Outside that profile, the
+script remains preview-only unless you explicitly add `--apply`.
+
 Silver output schemas are intended for Lina's analytics work:
 
 - `silver/historical_sales`: original invoice/product attributes, typed

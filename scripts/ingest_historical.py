@@ -288,6 +288,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=Path("/opt/spark/work/lakehouse"),
         help="Shared local path for Bronze Delta output and temporary staging.",
     )
+    parser.add_argument(
+        "--skip-if-exists",
+        action="store_true",
+        help="Keep the existing Bronze snapshot instead of re-ingesting the workbook.",
+    )
     return parser.parse_args(argv)
 
 
@@ -297,13 +302,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         format="%(asctime)s %(levelname)s %(message)s",
     )
     args = parse_args(argv)
+    bronze_path = args.lakehouse_root / "bronze" / "historical_sales"
+    reference_path = (
+        args.lakehouse_root / "reference" / "historical_sales_events.json"
+    )
+    if (
+        args.skip_if_exists
+        and (bronze_path / "_delta_log").is_dir()
+        and reference_path.is_file()
+    ):
+        logging.info(
+            "Historical Bronze already exists at %s; skipping workbook ingestion.",
+            bronze_path,
+        )
+        return 0
     if not args.input.is_file():
         raise FileNotFoundError(f"Dataset workbook not found: {args.input}")
 
     lakehouse_root = args.lakehouse_root
     staging_root = lakehouse_root / "_staging"
     staging_root.mkdir(parents=True, exist_ok=True)
-    bronze_path = lakehouse_root / "bronze" / "historical_sales"
     bronze_path.parent.mkdir(parents=True, exist_ok=True)
 
     spark = (
@@ -367,7 +385,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
             if not reference_sample:
                 raise RuntimeError("No valid historical sales found for event simulation")
-            reference_path = lakehouse_root / "reference" / "historical_sales_events.json"
             reference_path.parent.mkdir(parents=True, exist_ok=True)
             temporary_reference = reference_path.with_suffix(".json.tmp")
             with temporary_reference.open("w", encoding="utf-8", newline="\n") as output_file:

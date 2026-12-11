@@ -20,16 +20,20 @@ from pyspark.sql.functions import (
     count,
     countDistinct,
     date_add,
+    date_sub,
+    datediff,
     dayofmonth,
     dayofweek,
     dayofyear,
     explode,
     first,
+    floor,
     greatest,
     lag,
     lit,
     month,
     min as spark_min,
+    max as spark_max,
     round as spark_round,
     row_number,
     sequence,
@@ -38,6 +42,8 @@ from pyspark.sql.functions import (
     when,
     year,
 )
+
+from retailflow_rules import apply_stock_risk_rules
 
 
 FEATURE_COLUMNS = (
@@ -382,6 +388,150 @@ def latest_inventory(spark: SparkSession, root: Path) -> Optional[DataFrame]:
     )
 
 
+def build_store_forecasts(
+    spark: SparkSession,
+    root: Path,
+    predictions: DataFrame,
+    inventory: DataFrame,
+) -> DataFrame:
+    inventory_path = root / "silver" / "realtime_sales"
+    events = None
+    if inventory_path.is_dir():
+        events = spark.read.format("delta").load(str(inventory_path))
+
+    return allocate_store_forecasts(predictions, inventory, events)
+
+
+def allocate_store_forecasts(
+    predictions: DataFrame,
+    inventory: DataFrame,
+    events: Optional[DataFrame],
+) -> DataFrame:
+    if events is not None:
+        max_event_date = events.agg(
+            spark_max(to_date(col("event_timestamp"))).alias("max_event_date")
+        ).first()["max_event_date"]
+    else:
+        max_event_date = None
+
+    if max_event_date is not None:
+        store_sales = (
+            events.filter(
+                (to_date(col("event_timestamp")) >= date_sub(lit(max_event_date), 27))
+                & (col("quantity") > 0)
+            )
+            .groupBy("product_id", "store_id")
+            .agg(spark_sum("quantity").alias("store_sales_units"))
+        )
+    else:
+        store_sales = inventory.select("product_id", "store_id").limit(0).withColumn(
+            "store_sales_units", lit(0).cast("long")
+        )
+
+    stores = inventory.join(store_sales, ["product_id", "store_id"], "left").withColumn(
+        "store_sales_units", coalesce(col("store_sales_units"), lit(0))
+    )
+    by_product = Window.partitionBy("product_id")
+    by_store_share = Window.partitionBy("product_id").orderBy(
+        col("store_share").desc(), col("store_id").asc()
+    )
+    stores = (
+        stores.withColumn(
+            "total_store_sales",
+            spark_sum(coalesce(col("store_sales_units"), lit(0))).over(by_product),
+        )
+        .withColumn(
+            "store_count",
+            count(lit(1)).over(by_product),
+        )
+        .withColumn(
+            "store_share",
+            when(
+                col("total_store_sales") > 0,
+                coalesce(col("store_sales_units"), lit(0))
+                / col("total_store_sales"),
+            ).otherwise(lit(1.0) / col("store_count")),
+        )
+        .withColumn(
+            "store_allocation_method",
+            when(
+                col("total_store_sales") > 0,
+                lit("synthetic_sales_share_28d"),
+            ).otherwise(lit("synthetic_equal_split_no_sales")),
+        )
+    )
+    allocated = (
+        stores.join(predictions, "product_id", "inner")
+        .withColumn("product_forecast_units_7d", col("forecast_units_7d"))
+        .withColumn("product_predicted_revenue_7d", col("predicted_revenue_7d"))
+        .withColumn(
+            "allocated_floor",
+            floor(col("forecast_units_7d") * col("store_share")).cast("long"),
+        )
+        .withColumn(
+            "allocated_floor_total",
+            spark_sum("allocated_floor").over(by_product),
+        )
+        .withColumn("allocation_rank", row_number().over(by_store_share))
+        .withColumn(
+            "forecast_units_7d",
+            col("allocated_floor")
+            + when(
+                col("allocation_rank")
+                <= col("forecast_units_7d") - col("allocated_floor_total"),
+                lit(1),
+            ).otherwise(lit(0)),
+        )
+        .withColumn(
+            "predicted_revenue_7d",
+            when(
+                col("product_forecast_units_7d") > 0,
+                col("product_predicted_revenue_7d") * col("store_share"),
+            ).otherwise(lit(0.0)),
+        )
+        .withColumn(
+            "forecast_horizon_days",
+            datediff(col("forecast_end_date"), col("forecast_start_date")) + 1,
+        )
+        # Shared with the speed layer (stream_stock_alerts.py).
+        .transform(
+            lambda frame: apply_stock_risk_rules(
+                frame,
+                stock_column="stock_quantity",
+                forecast_column="forecast_units_7d",
+                horizon_days=col("forecast_horizon_days"),
+            )
+        )
+        .withColumn(
+            "forecast_evaluation_grain",
+            lit("product_level_online_retail_ii"),
+        )
+        .select(
+            "product_id",
+            "store_id",
+            "stock_quantity",
+            "updated_at",
+            "store_sales_units",
+            "store_share",
+            "store_allocation_method",
+            "forecast_evaluation_grain",
+            "forecast_start_date",
+            "forecast_end_date",
+            "forecast_units_7d",
+            "predicted_revenue_7d",
+            "predicted_shortage_units",
+            "stockout_risk",
+            "days_of_cover",
+            "alert_level",
+            "model_name",
+            "model_rmse",
+            "model_mae",
+            "trained_through",
+        )
+    )
+    return allocated
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     logging.basicConfig(
         level=logging.INFO,
@@ -538,23 +688,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         inventory = latest_inventory(spark, root)
         replenishment_rows = 0
         if inventory is not None:
-            risk = (
-                inventory.join(predictions, "product_id", "inner")
-                .withColumn(
-                    "predicted_shortage_units",
-                    greatest(
-                        lit(0),
-                        col("forecast_units_7d") - col("stock_quantity"),
-                    ),
-                )
-                .withColumn(
-                    "stockout_risk",
-                    col("stock_quantity") < col("forecast_units_7d"),
-                )
+            risk = build_store_forecasts(
+                spark,
+                root,
+                predictions,
+                inventory,
             )
+            write_delta(risk, root / "gold" / "demand_forecasts_by_store")
             replenishment_rows = write_delta(
                 risk, root / "gold" / "replenishment_risk"
             )
+            stockout_summary = risk.filter(col("stockout_risk")).agg(
+                count(lit(1)).alias("at_risk_products"),
+                spark_sum("predicted_shortage_units").alias("shortage_units"),
+            ).first()
+            if stockout_summary["at_risk_products"]:
+                logging.warning(
+                    "Projected stockout risk: %s product/store pairs, "
+                    "%s shortage units; see Gold replenishment_risk.",
+                    stockout_summary["at_risk_products"],
+                    stockout_summary["shortage_units"],
+                )
             if replenishment_rows == 0:
                 logging.warning(
                     "No product IDs matched between Gold demand forecasts and "

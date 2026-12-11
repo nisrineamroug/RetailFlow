@@ -48,3 +48,34 @@ streaming offsets/checkpoints are stored at
 `/opt/spark/work/lakehouse/checkpoints/realtime_sales` inside the Spark volume.
 Do not delete the checkpoint when resuming the same stream, or previously
 processed Kafka events may be replayed.
+
+With `docker compose --profile khadija up -d`, the sales producer runs
+continuously, and the `stream-processors` service runs this consumer, the CDC
+consumer, and the speed layer as three queries of one Spark application
+(`scripts/run_stream_processors.py`). Each query keeps the checkpoint the
+standalone script uses, so you can switch between them without replaying
+offsets. The producer waits for the sample
+reference created during historical ingestion and defaults to 10,000
+events/hour. The producer assigns synthetic store IDs; these are suitable for
+demonstrating the pipeline, not validating actual store performance.
+
+## Speed layer (real-time stock alerts)
+
+Kafka sales events land in Bronze continuously and reach Silver/Gold in the
+daily batch. Stock alerting does not wait for the batch:
+`scripts/stream_stock_alerts.py` reads the Debezium topic
+`retailflow.public.inventory` directly in 10-second micro-batches. It joins
+each product/store's latest stock to the Gold forecast and upserts
+`analytics.realtime_stock_status` and `analytics.realtime_stock_alerts` in
+PostgreSQL for Grafana and Superset. It keeps its own checkpoint
+(`checkpoints/speed_stock_alerts`), so it never competes with the Bronze CDC
+consumer for offsets. See [`khadija-deliverables.md`](khadija-deliverables.md)
+for alert levels and dashboards. For a one-off catch-up run:
+
+```powershell
+Submit-RetailFlowJob -ScriptName 'stream_stock_alerts.py' -Packages $kafkaPackages -ScriptArgs @('--once')
+```
+
+That command needs `POSTGRES_DB`, `POSTGRES_USER`, and `POSTGRES_PASSWORD` in
+the Spark container environment. The `khadija` profile's `stream-processors`
+service provides them.

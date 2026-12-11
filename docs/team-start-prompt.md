@@ -151,9 +151,14 @@ locally, or receive generated outputs through the team's approved file-sharing
 method.
 
 The ingestion, Bronze/Silver, quality, and Gold/ML jobs are implemented. The
-remaining team work is orchestration/dashboard, metadata catalog, monitoring,
-and security/RGPD governance. See `README.md` and the component guides in
-`docs\` for more detail.
+optional `khadija` Compose profile runs the whole Lambda pipeline
+automatically: the Airflow DAG (un-paused at startup), the real-time stock
+alert speed layer, the Superset dashboard built as code, three provisioned
+Grafana dashboards, the metadata catalog, and the security/RGPD documentation.
+Set `SUPERSET_ADMIN_PASSWORD` (and the other passwords) in `.env`, give Docker
+Desktop at least 8 GB of memory, and start it with
+`docker compose --profile khadija up -d --build`. See
+`docs\khadija-deliverables.md` for URLs, logins, and troubleshooting.
 
 `docker compose down` stops the services but preserves their data. **Do not run
 `docker compose down -v` unless you intend to erase the local database, Kafka,
